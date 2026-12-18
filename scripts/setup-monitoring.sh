@@ -10,7 +10,21 @@
 #        alertmanager-sns.yml           —— Alertmanager 路由和 SNS 接收方示例
 #        alertmanager-sns-policy.json   —— Alertmanager 所用身份需要的最小 IAM 权限
 # 用法：PROM_SOURCE=10.0.0.10/32 scripts/setup-monitoring.sh
+#        off：删掉上面 1、2 和本地生成的文件（token 立即失效）；SNS 主题保留（srctl alarms 也用它，destroy 时删除）
 source "$(dirname "$0")/lib.sh"
+
+mode="${1:-on}"
+if [[ "$mode" == off ]]; then
+  kc delete secret prometheus-reader-token --ignore-not-found >/dev/null
+  kc delete rolebinding,role,serviceaccount prometheus-reader --ignore-not-found >/dev/null
+  CSG="$(aws eks describe-cluster --name "$CLUSTER_NAME" --query cluster.resourcesVpcConfig.clusterSecurityGroupId --output text)"
+  ids="$(aws ec2 describe-security-group-rules --filters Name=group-id,Values="$CSG" \
+          --query "SecurityGroupRules[?!IsEgress && Description=='prometheus' && (FromPort==\`8030\` || FromPort==\`8040\`)].SecurityGroupRuleId" --output text)"
+  [[ -n "$ids" ]] && aws ec2 revoke-security-group-ingress --group-id "$CSG" --security-group-rule-ids $ids >/dev/null && log "revoked $(wc -w <<<"$ids") Prometheus rule(s) on $CSG"
+  [[ -d "$WORK_DIR/monitoring" ]] && rm -rf "${WORK_DIR:?}/monitoring" && log "deleted $WORK_DIR/monitoring (token copies on the Prometheus server no longer work)"
+  log "Prometheus access removed; remove the scrape job and alert rules from your Prometheus yourself"; exit 0
+fi
+[[ "$mode" == on ]] || die "usage: srctl monitoring [on|off]   (on needs PROM_SOURCE=<CIDR|sg-id>)"
 
 PROM_SOURCE="${PROM_SOURCE:-}"
 [[ -n "$PROM_SOURCE" ]] || die "set PROM_SOURCE to the Prometheus server's CIDR (e.g. 10.0.0.10/32) or security group id (sg-...)"

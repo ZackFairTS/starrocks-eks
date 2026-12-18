@@ -165,12 +165,23 @@ if [[ -n "$frontends" ]]; then
 fi
 
 sec "Protection & backup"
-if kc get deploy sr-autoheal >/dev/null 2>&1; then
-  [[ "$(kc get deploy sr-autoheal -o jsonpath='{.status.readyReplicas}')" -ge 1 ]] && ok "autoheal running" \
-    || bad "autoheal deployed but not ready" "kubectl -n $NAMESPACE describe deploy sr-autoheal"
-else
-  warn "autoheal not deployed: failed nodes wait for manual action" "srctl autoheal on"
-fi
+# 可选组件：DOCTOR_EXPECT 里列出的（默认 autoheal backup alarms，生产建议）没开时警告，没列出的只报告状态
+expect="${DOCTOR_EXPECT-autoheal backup alarms}"
+optional() {   # optional <名字> <资源> <没开时的后果> <打开命令>
+  local name="$1" res="$2" why="$3" how="$4" r
+  if kc get $res >/dev/null 2>&1; then
+    r="$(kc get $res -o jsonpath='{.status.readyReplicas}' 2>/dev/null)"
+    if [[ "$res" == deploy/* && "${r:-0}" -lt 1 ]]; then bad "$name deployed but not ready" "kubectl -n $NAMESPACE describe $res"
+    else ok "$name on"; fi
+  elif [[ " $expect " == *" $name "* ]]; then warn "$name off: $why" "$how   (or remove $name from DOCTOR_EXPECT if this is intended)"
+  else ok "$name off (not in DOCTOR_EXPECT)"; fi
+}
+optional autoheal deploy/sr-autoheal "failed nodes wait for manual action" "srctl autoheal on"
+optional backup cronjob/sr-fe-meta-backup "no copy of FE metadata outside the cluster (3.3 has no cluster snapshot)" "srctl backup-cron on"
+optional alarms deploy/sr-monitor "nobody is notified when the cluster breaks" "srctl alarms"
+if kc get sts "${SR_NAME}-fe" -o jsonpath='{.spec.template.spec.containers[*].name}' 2>/dev/null | grep -qw log-shipper; then ok "logging on"
+elif [[ " $expect " == *" logging "* ]]; then warn "logging off: logs stay on pods/nodes; srctl queries slow needs them" "srctl logging; LOG_SHIPPING=true; srctl deploy   (or remove logging from DOCTOR_EXPECT)"
+else ok "logging off (not in DOCTOR_EXPECT)"; fi
 for b in fe cn; do
   kc get pdb "${SR_NAME}-$b" >/dev/null 2>&1 && ok "PodDisruptionBudget ${SR_NAME}-$b present" \
     || warn "PodDisruptionBudget ${SR_NAME}-$b missing: a drain may evict several $b pods at once" "srctl deploy"

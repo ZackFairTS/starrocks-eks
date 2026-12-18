@@ -151,3 +151,16 @@ image_ref() {
 # helm 的 repository / tag 两段式写法（tag 里带 @digest，K8s 接受 repo:tag@digest）
 image_repo() { local r; r="$(image_ref "$1")"; r="${r%@*}"; echo "${r%:*}"; }
 image_tag()  { local r d=""; r="$(image_ref "$1")"; [[ "$r" == *@* ]] && d="@${r#*@}"; r="${r%@*}"; echo "${r##*:}${d}"; }
+
+# 本集群的 CloudWatch 告警：指标命名空间是 StarRocks/<集群>（含指标运算的告警，它们的命名空间在 Metrics 里）。
+# 不按名字前缀找：集群 sreks 的前缀 sreks- 会匹配到 sreks-test 的告警。
+cluster_alarms() {
+  local ns="StarRocks/${CLUSTER_NAME}"
+  aws cloudwatch describe-alarms --query "MetricAlarms[?Namespace=='$ns' || length(Metrics[?MetricStat.Metric.Namespace=='$ns'] || \`[]\`) > \`0\`].AlarmName" --output text | tr '\t' '\n' | grep . || true
+}
+# 删除 eksctl 建的 IRSA（ServiceAccount + CloudFormation 栈 + IAM 角色）；不存在时什么都不做
+remove_irsa() {   # remove_irsa <namespace> <serviceaccount>
+  eksctl get iamserviceaccount --cluster "$CLUSTER_NAME" --region "$AWS_REGION" --namespace "$1" --name "$2" -o json 2>/dev/null | grep -q '"name"' || return 0
+  eksctl delete iamserviceaccount --cluster "$CLUSTER_NAME" --region "$AWS_REGION" --namespace "$1" --name "$2" --wait >/dev/null 2>&1 \
+    && log "removed IRSA $1/$2 (IAM role and its CloudFormation stack)" || log "WARNING: could not remove IRSA $1/$2"
+}

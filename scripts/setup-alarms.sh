@@ -6,13 +6,26 @@
 source "$(dirname "$0")/lib.sh"
 mode="${1:-on}"; SA=sr-monitor; CWNS="StarRocks/${CLUSTER_NAME}"; P="${CLUSTER_NAME}-"
 if [[ "$mode" == off ]]; then
-  kc delete deployment sr-monitor --ignore-not-found
-  names=$(aws cloudwatch describe-alarms --alarm-name-prefix "$P" --query 'MetricAlarms[].AlarmName' --output text)
-  [[ -n "$names" ]] && aws cloudwatch delete-alarms --alarm-names $names
-  log "sr-monitor and alarms removed"; exit 0
+  # 删掉本脚本建的全部东西；备份告警（fe-meta-backup-missing）属于 backup-cron，SNS 主题（上面有订阅）由 destroy 删除
+  kc delete deployment sr-monitor --ignore-not-found >/dev/null
+  kc delete configmap sr-monitor-script --ignore-not-found >/dev/null
+  kc delete role,rolebinding sr-monitor --ignore-not-found >/dev/null
+  kubectl delete clusterrole,clusterrolebinding sr-monitor --ignore-not-found >/dev/null
+  names="$(cluster_alarms | { grep -vx "${P}fe-meta-backup-missing" || true; } | tr '\n' ' ')"
+  [[ -n "${names// }" ]] && aws cloudwatch delete-alarms --alarm-names $names
+  remove_irsa "$NAMESPACE" "$SA"
+  log "sr-monitor, its IAM role and $(wc -w <<<"$names") alarms removed (SNS topic kept: it has your subscriptions)"; exit 0
 fi
-TOPIC_ARN="$(aws sns list-topics --query "Topics[?ends_with(TopicArn, ':${ALERT_SNS_TOPIC:-${CLUSTER_NAME}-alerts}')].TopicArn | [0]" --output text)"
-[[ "$TOPIC_ARN" == None || -z "$TOPIC_ARN" ]] && TOPIC_ARN="$(aws sns create-topic --name "${CLUSTER_NAME}-alerts" --tags Key=project,Value="$CLUSTER_NAME" --query TopicArn --output text)"
+[[ "$mode" == on ]] || die "usage: srctl alarms [on|off]"
+# 告警发到哪：ALERT_SNS_TOPIC 为空 → <集群>-alerts；填名字 → 用这个主题（没有就建）；none → 只建告警不发通知
+if [[ "${ALERT_SNS_TOPIC:-}" == none ]]; then
+  TOPIC_ARN=""; log "ALERT_SNS_TOPIC=none: alarms are created without notifications"
+else
+  topic="${ALERT_SNS_TOPIC:-${CLUSTER_NAME}-alerts}"
+  TOPIC_ARN="$(aws sns list-topics --query "Topics[?ends_with(TopicArn, ':${topic}')].TopicArn | [0]" --output text)"
+  [[ "$TOPIC_ARN" == None || -z "$TOPIC_ARN" ]] && TOPIC_ARN="$(aws sns create-topic --name "$topic" --tags Key=project,Value="$CLUSTER_NAME" --query TopicArn --output text)"
+fi
+ACTIONS=(); [[ -n "$TOPIC_ARN" ]] && ACTIONS=(--alarm-actions "$TOPIC_ARN" --ok-actions "$TOPIC_ARN")
 
 cfg="$WORK_DIR/monitor-irsa.yaml"
 cat > "$cfg" <<YAML
@@ -105,10 +118,15 @@ alarm() {
   aws cloudwatch put-metric-alarm --alarm-name "${P}$1" --namespace "$CWNS" --metric-name "$2" --statistic "$3" \
     --comparison-operator "$4" --threshold "$5" --period "$6" --evaluation-periods "$7" --datapoints-to-alarm "$7" \
     --treat-missing-data "$8" "${dims[@]}" --alarm-description "${10:-}" \
-    --alarm-actions "$TOPIC_ARN" --ok-actions "$TOPIC_ARN" --tags Key=project,Value="$CLUSTER_NAME"
+    "${ACTIONS[@]}" --tags Key=project,Value="$CLUSTER_NAME"
 }
 alarm monitor-down        Heartbeat         Sum     LessThanThreshold     1  60 5 breaching    "" "sr-monitor 5 分钟没有心跳：本组其他告警都失效了"
-alarm autoheal-down       AutohealHeartbeat Sum     LessThanThreshold     1  60 5 breaching    "" "autoheal 5 分钟没有心跳：坏节点不会被自动替换"
+# autoheal 没开时不建这个告警（缺数据算告警，会一直响）；srctl autoheal on 之后再跑一次 srctl alarms
+if kc get deploy sr-autoheal >/dev/null 2>&1; then
+  alarm autoheal-down     AutohealHeartbeat Sum     LessThanThreshold     1  60 5 breaching    "" "autoheal 5 分钟没有心跳：坏节点不会被自动替换"
+else
+  aws cloudwatch delete-alarms --alarm-names "${P}autoheal-down"; log "autoheal not deployed: no autoheal-down alarm"
+fi
 alarm no-fe-leader        HasLeader         Maximum LessThanThreshold     1  60 2 breaching    "" "2 分钟没有 FE Leader：集群不可写"
 alarm fe-not-alive        FEAlive           Minimum LessThanThreshold "${FE_REPLICAS}" 60 3 notBreaching "" "存活 FE 少于 ${FE_REPLICAS} 台超过 3 分钟（再少一台就失去多数派）"
 alarm cn-all-down         CNAlive           Maximum LessThanThreshold     1  60 2 notBreaching "" "没有存活的 CN：查询和导入全部失败"
@@ -129,11 +147,11 @@ alarm routine-load-paused RoutineLoadPaused Maximum GreaterThanOrEqualToThreshol
 # CN 少于登记数：用指标运算（CNTotal - CNAlive）
 aws cloudwatch put-metric-alarm --alarm-name "${P}cn-not-alive" --evaluation-periods 5 --datapoints-to-alarm 5 \
   --comparison-operator GreaterThanOrEqualToThreshold --threshold 1 --treat-missing-data notBreaching \
-  --alarm-description "有 CN 掉线超过 5 分钟（登记数 > 存活数）" --alarm-actions "$TOPIC_ARN" --ok-actions "$TOPIC_ARN" \
+  --alarm-description "有 CN 掉线超过 5 分钟（登记数 > 存活数）" "${ACTIONS[@]}" \
   --tags Key=project,Value="$CLUSTER_NAME" --metrics "$(cat <<JSON
 [{"Id":"t","MetricStat":{"Metric":{"Namespace":"$CWNS","MetricName":"CNTotal"},"Period":60,"Stat":"Maximum"},"ReturnData":false},
  {"Id":"a","MetricStat":{"Metric":{"Namespace":"$CWNS","MetricName":"CNAlive"},"Period":60,"Stat":"Maximum"},"ReturnData":false},
  {"Id":"d","Expression":"t - a","Label":"CN not alive","ReturnData":true}]
 JSON
 )"
-log "sr-monitor running; $(aws cloudwatch describe-alarms --alarm-name-prefix "$P" --query 'length(MetricAlarms)') alarms -> $TOPIC_ARN"
+log "sr-monitor running; $(cluster_alarms | grep -c .) alarms -> ${TOPIC_ARN:-(no notifications)}"

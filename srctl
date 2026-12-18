@@ -11,7 +11,7 @@ usage() {
 用法：srctl [-c config.env] <命令> [参数]
 
 日常
-  status                    节点、Pod、FE/CN 登记情况
+  status                    节点、Pod、FE/CN 登记情况，以及各组件是否开启
   doctor                    体检：逐项检查并给出该执行的命令（出问题先跑它）
   scale <N>                 CN 扩缩到 N 台（故障承接全量负载：scale 8；平时至少 2 台，1 台时滚动和节点故障会中断查询）
   queries [list|kill|kill-user|slow|top|errors]   正在执行的查询（所有 FE）、终止查询；慢查询/失败查询（审计日志）
@@ -41,15 +41,15 @@ FE 元数据（3.3 没有集群快照，元数据丢了数据也读不回来）
   replace-cn-nodegroup <新名字>                     CN 节点组蓝绿替换（换机型/多机型/子网等创建后不能改的设置）
 
 访问
-  access [on|off]           内网 NLB：FE 9030/8030 + FE Proxy 8080（集群外 Stream Load）
+  access [on|off [--uninstall]]   内网 NLB：FE 9030/8030 + FE Proxy 8080（集群外 Stream Load）；--uninstall 连 Controller 一起删
   tls                       NLB 8443 TLS 监听（ACCESS_TLS=true，ACM 证书）；FE 自身的 MySQL TLS（FE_TLS）在官方 3.3 镜像里不可用
   endpoints [on|off]        VPC 接口端点（ECR/STS/EC2/ASG/ELB/日志/指标/SNS），节点不经 NAT 也能启动和自愈
   api-endpoint              EKS API 打开私有端点；按 EKS_PUBLIC_ACCESS_CIDRS 限制或关闭公网端点
 
 监控
-  logging                   日志外送到 CloudWatch Logs（建日志组和权限；之后 LOG_SHIPPING=true 再 deploy）
+  logging [on|off [--delete-logs]]   日志外送到 CloudWatch Logs（on 后 LOG_SHIPPING=true 再 deploy；关：LOG_SHIPPING=false、deploy、logging off）
   alarms [on|off]           集群内监控 sr-monitor + CloudWatch 告警到 SNS（不依赖 Prometheus）
-  monitoring                生成接入已有 Prometheus/Alertmanager/Grafana 的配置（需 PROM_SOURCE=<CIDR|sg-id>）
+  monitoring [on|off]       生成接入已有 Prometheus/Alertmanager/Grafana 的配置（需 PROM_SOURCE=<CIDR|sg-id>）；off 收回访问权限
 
 生命周期
   mirror-images [名字...]   把所有镜像同步到私有 ECR 并写 images.lock（IMAGE_SOURCE=ecr 时部署只用这些）

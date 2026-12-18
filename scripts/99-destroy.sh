@@ -52,7 +52,7 @@ done
 pol="arn:aws:iam::${ACCOUNT_ID}:policy/${CLUSTER_NAME}-lbc"
 aws iam get-policy --policy-arn "$pol" >/dev/null 2>&1 && { aws iam delete-policy --policy-arn "$pol" && log "deleted IAM policy ${CLUSTER_NAME}-lbc"; }
 # srctl alarms / backup-cron 建的告警：按指标命名空间 StarRocks/<集群> 识别（不按名字前缀，免得误删名字相近的集群的告警）
-al="$(aws cloudwatch describe-alarms --query "MetricAlarms[?Namespace=='StarRocks/${CLUSTER_NAME}'].AlarmName" --output text | tr '\t' ' ')"
+al="$(cluster_alarms | tr '\n' ' ')"
 [[ -n "${al// }" ]] && { aws cloudwatch delete-alarms --alarm-names $al && log "deleted $(wc -w <<<"$al") CloudWatch alarms"; }
 # srctl tls 导入 ACM 的证书（按 project 标签识别；NLB 删掉后才删得掉）
 for arn in $(aws acm list-certificates --query 'CertificateSummaryList[].CertificateArn' --output text); do
@@ -77,4 +77,5 @@ if [[ -n "$lgs" ]]; then
   else log "log groups kept: $(echo $lgs)"; fi
 fi
 $delete_bucket || log "bucket $S3_BUCKET kept (with marker _starrocks_cluster_initialized): a new cluster on it will refuse to start until the bucket is emptied"
+rm -f "$WORK_DIR/kubeconfig"   # 指向已删除的集群；同名重建时由 lib.sh 重新生成
 log "destroyed $CLUSTER_NAME"

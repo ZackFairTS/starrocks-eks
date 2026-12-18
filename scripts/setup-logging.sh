@@ -6,8 +6,28 @@
 # 日志流名 = Pod 名/文件名。本脚本建日志组、给 FE/CN 的 IRSA 角色加写日志权限、生成 sidecar 配置；
 # sidecar 本身由 srctl deploy 加进 FE/CN（LOG_SHIPPING=true），所以执行完要再 deploy 一次（FE/CN 会滚动重启）。
 source "$(dirname "$0")/lib.sh"
+# 关闭：LOG_SHIPPING=false，srctl deploy（去掉 sidecar），再 srctl logging off [--delete-logs]
+#   off 删除 sidecar 配置和写日志的权限；日志组默认保留（审计日志可能要留存），--delete-logs 才删
 LG="/starrocks/${CLUSTER_NAME}"
 RET="${LOG_RETENTION_DAYS:-30}"; ARET="${AUDIT_LOG_RETENTION_DAYS:-180}"
+mode="${1:-on}"
+if [[ "$mode" == off ]]; then
+  [[ "${LOG_SHIPPING:-false}" == true ]] && die "LOG_SHIPPING=true in config: set it to false and run srctl deploy first (removes the sidecars), then srctl logging off"
+  for b in fe cn; do
+    kc get sts "${SR_NAME}-$b" -o jsonpath='{.spec.template.spec.containers[*].name}' 2>/dev/null | grep -qw log-shipper \
+      && die "${SR_NAME}-$b still has the log-shipper sidecar: run srctl deploy (LOG_SHIPPING=false) and wait for the rollout first"
+  done
+  kc delete configmap sr-fluentbit-fe sr-fluentbit-cn --ignore-not-found >/dev/null
+  role="$(kc get sa "$SA_NAME" -o jsonpath='{.metadata.annotations.eks\.amazonaws\.com/role-arn}' 2>/dev/null)"; role="${role##*/}"
+  [[ -n "$role" ]] && aws iam delete-role-policy --role-name "$role" --policy-name cloudwatch-logs 2>/dev/null && log "IAM: removed log write permission from $role"
+  rm -f "$WORK_DIR/fluent-bit-fe.conf" "$WORK_DIR/fluent-bit-cn.conf"
+  lgs="$(aws logs describe-log-groups --log-group-name-prefix "$LG/" --query 'logGroups[].logGroupName' --output text)"
+  if [[ " $* " == *" --delete-logs "* ]]; then
+    for g in $lgs; do aws logs delete-log-group --log-group-name "$g" && log "deleted log group $g"; done
+  elif [[ -n "$lgs" ]]; then log "log groups kept: $(echo $lgs) (add --delete-logs to delete them)"; fi
+  log "log shipping removed"; exit 0
+fi
+[[ "$mode" == on ]] || die "usage: srctl logging [on|off [--delete-logs]]"
 
 for g in fe cn audit; do
   aws logs create-log-group --log-group-name "$LG/$g" --tags project="$CLUSTER_NAME" 2>/dev/null || true

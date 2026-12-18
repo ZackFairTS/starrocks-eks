@@ -5,7 +5,7 @@
 #          <集群名>-proxy  8080 → FE Proxy（nginx）。Stream Load 走这里：FE 返回的 307 重定向指向
 #                          CN 的集群内域名，集群外解析不了；FE Proxy 在集群内跟随重定向，客户端只看到 8080。
 #        NLB 只允许 ACCESS_CIDRS 访问（默认 VPC 网段），健康检查用 FE 的 /api/health。
-#   off：删除两个 NLB Service（Controller 保留）。
+#   off：删除两个 NLB Service（Controller 保留）；off --uninstall 再卸载 Controller、删它的 IAM 角色和策略。
 # FE Proxy 由 config.env 的 FE_PROXY_REPLICAS 控制，在 srctl deploy 里部署。
 source "$(dirname "$0")/lib.sh"
 mode="${1:-on}"
@@ -17,6 +17,19 @@ FE_SVC="${CLUSTER_NAME}-fe"; PROXY_SVC="${CLUSTER_NAME}-proxy"
 if [[ "$mode" == off ]]; then
   kc delete svc "$FE_SVC" "$PROXY_SVC" --ignore-not-found
   log "NLB services deleted (the controller removes the NLBs in about a minute)"
+  [[ "${2:-}" == --uninstall ]] || exit 0
+  # 等 Controller 删掉 NLB 和它建的安全组，再卸载 Controller（先卸载的话 NLB 会留下来）
+  for _ in $(seq 1 60); do
+    left="$(aws elbv2 describe-load-balancers --query 'LoadBalancers[].LoadBalancerArn' --output text 2>/dev/null | tr '\t' '\n' \
+            | while read -r a; do [[ -n "$a" ]] && aws elbv2 describe-tags --resource-arns "$a" \
+                --query "TagDescriptions[0].Tags[?Key=='elbv2.k8s.aws/cluster'].Value | [0]" --output text; done | grep -cx "$CLUSTER_NAME" || true)"
+    (( left == 0 )) && break; sleep 5
+  done
+  (( left == 0 )) || die "NLBs of $CLUSTER_NAME still exist after 5 min; not uninstalling the controller"
+  helm uninstall aws-load-balancer-controller -n kube-system --wait >/dev/null 2>&1 && log "Load Balancer Controller uninstalled"
+  remove_irsa kube-system "$SA"
+  pol="arn:aws:iam::${ACCOUNT_ID}:policy/${POLICY_NAME}"
+  aws iam get-policy --policy-arn "$pol" >/dev/null 2>&1 && aws iam delete-policy --policy-arn "$pol" && log "deleted IAM policy $POLICY_NAME"
   exit 0
 fi
 [[ "$mode" == on ]] || die "usage: $0 [on|off]"
@@ -100,6 +113,7 @@ if kc get deploy "${SR_NAME}-fe-proxy" >/dev/null 2>&1; then
     "[$(http_ports 8080 8080)]" 8080 /nginx/health
 else
   log "WARNING: FE proxy not deployed (FE_PROXY_REPLICAS=0): Stream Load from outside the cluster will not work"
+  kc get svc "$PROXY_SVC" >/dev/null 2>&1 && { kc delete svc "$PROXY_SVC" >/dev/null; log "deleted $PROXY_SVC (no FE proxy behind it any more)"; }
 fi
 
 for s in "$FE_SVC" "$PROXY_SVC"; do

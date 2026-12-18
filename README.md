@@ -110,6 +110,30 @@ mysql -h "$(kubectl -n starrocks get svc <集群>-fe -o jsonpath='{.status.loadB
 
 **改 root 密码用 `srctl rotate-root-password`**：生成新密码，`ALTER USER root`，更新 Secret，再等每个 CN 挂载的密码文件刷新（kubelet 同步约 1 分钟）。CN 退出前「从 FE 摘掉自己」读的是这个文件，不是启动时的环境变量，所以改密码后不用重启 Pod。实测：改完密码后依次删掉 2 个 CN Pod，两次 `DROP COMPUTE NODE` 都用新密码成功，探测 205 次查询、103 次写入全部成功。备份 CronJob 每次运行都从 Secret 读密码；sr-monitor 和 autoheal 只读 FE 的 HTTP 指标和 K8s API，不用密码。
 
+## 组件：核心和可选
+
+只有 `srctl create` + `srctl deploy`（EKS、FE/CN、S3 存储卷、CN preStop、PDB、运维用户）是必需的，其余组件都可以单独打开和关掉，关掉后 StarRocks 照常运行。`srctl status` 最后一段列出每个组件当前是否开启。
+
+| 组件 | 打开 | 关掉（删掉它建的所有东西） | 关掉时保留 | 谁依赖它 |
+|---|---|---|---|---|
+| 日志外送（Fluent Bit → CloudWatch Logs） | `srctl logging`，`LOG_SHIPPING=true`，`srctl deploy` | `LOG_SHIPPING=false`，`srctl deploy`（去掉 sidecar，滚动重启），`srctl logging off` | 日志组（审计日志可能要留存；`--delete-logs` 才删） | `srctl queries slow / top / errors` |
+| CloudWatch 告警（sr-monitor + 告警） | `srctl alarms` | `srctl alarms off`（Deployment、权限、IAM 角色、告警） | SNS 主题（上面有订阅；destroy 时删） | — |
+| 接入已有 Prometheus | `PROM_SOURCE=<CIDR\|sg-id> srctl monitoring` | `srctl monitoring off`（只读账号和 token、安全组规则、本地生成的文件） | Prometheus 那边的抓取配置要自己删 | — |
+| 自动修复 autoheal | `srctl autoheal on` | `srctl autoheal off`（Deployment、权限、IAM 角色、`autoheal-down` 告警） | — | — |
+| 元数据定时备份 | `srctl backup-cron on` | `srctl backup-cron off`（CronJob、权限、IAM 角色、告警） | S3 上已有的备份 | `upgrade-starrocks`（不开时要 `--skip-backup`） |
+| 内网 NLB | `srctl access on` | `srctl access off`；`--uninstall` 连 Load Balancer Controller、它的 IAM 角色和策略一起删 | — | 集群外客户端 |
+| FE Proxy（集群外 Stream Load） | `FE_PROXY_REPLICAS=2`，`srctl deploy`，`srctl access on` | `FE_PROXY_REPLICAS=0`，`srctl deploy`，`srctl access on`（删掉它的 NLB） | — | 集群外 Stream Load |
+| NLB 的 TLS | `srctl tls`，`ACCESS_TLS=true`，`srctl access on` | `ACCESS_TLS=false`，`srctl access on` | ACM 证书（destroy 时删） | — |
+| VPC 接口端点 | `srctl endpoints` | `srctl endpoints off` | — | 不经 NAT 运行 |
+| 私有 ECR 镜像 | `srctl mirror-images`，`IMAGE_SOURCE=ecr` | `IMAGE_SOURCE=public`，`srctl deploy` | ECR 仓库（多个集群共用） | — |
+| 查询超时、资源组 | `srctl workload` | 用 SQL 改回（`DROP RESOURCE GROUP`、`SET GLOBAL query_timeout`） | — | — |
+
+- `srctl doctor` 只对 `DOCTOR_EXPECT` 里列出的组件（默认 `autoheal backup alarms`，生产建议）在没开时警告，没列出的只报告开关状态。不要某个组件时从这里去掉，doctor 才会是退出码 0。
+- 实测（12-18，临时集群，从 `config.env.example` 开始）：先只装核心（不外送日志、没有 FE Proxy）→ 冒烟通过；再把上表的组件全部打开 → 冒烟和 doctor 通过；再全部关掉 → 冒烟通过。比较「只装核心」和「全部关掉之后」的清单（K8s 对象、集群级 RBAC、IAM 角色和内联策略、告警、日志组、安全组规则、NLB、CloudFormation 栈、本地生成的 token）：只差 Helm 自己的两条发布记录，组件加进来的约 70 项全部删干净；最后 destroy 后没有任何遗留。共 58 分钟。这一轮修掉：`cn-not-alive` 是指标运算告警，按命名空间找不到它，destroy 漏删；`backup-cron off` 和 `alarms off` 在没有可删的对象时会中途退出；FE Proxy 关掉后它的 NLB 还在；autoheal 关掉后 `autoheal-down` 告警会一直响；destroy 后本地 kubeconfig 还指向已删除的集群。
+- 告警发到哪里：`ALERT_SNS_TOPIC` 为空时用 `<集群>-alerts`；填名字就用那个主题（不存在就建）；`none` 只建告警不发通知。
+- 日志和告警的去向是 CloudWatch Logs 和 SNS。要送到 OpenSearch、Loki 等，改 `logging/fluent-bit.conf.tpl` 的 `[OUTPUT]`；告警经 SNS 可以再转邮件、聊天机器人或 Lambda。
+- 两种监控可以只用一种，也可以都用：CloudWatch 这套不依赖任何外部系统，Prometheus 这套接进已有的 Grafana / Alertmanager。
+
 ## 扩缩容是怎么做的
 
 一台 CN 要跑起来，既要有机器，也要有 Pod，两者由不同的东西管：

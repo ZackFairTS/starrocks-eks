@@ -3,7 +3,7 @@
 # 用法：setup-autoheal.sh [on|off|dry-run]
 #   on       部署并启用（默认）
 #   dry-run  部署，但只记录将要执行的动作，不真正执行
-#   off      删除 Deployment（IAM 角色保留，99-destroy 删除集群时一起删除）
+#   off      删除 Deployment、权限和 IAM 角色
 # 需要的 AWS 权限通过 IRSA 授予：ec2:DescribeInstances、autoscaling:DescribeAutoScalingInstances、
 # 本集群 ASG 上的 autoscaling:SetInstanceHealth（按 eks:cluster-name 标签限定），可选 sns:Publish 到告警主题。
 source "$(dirname "$0")/lib.sh"
@@ -11,8 +11,13 @@ mode="${1:-on}"
 SA=sr-autoheal
 
 if [[ "$mode" == off ]]; then
-  kc delete deployment sr-autoheal --ignore-not-found
-  log "autoheal disabled"; exit 0
+  kc delete deployment sr-autoheal --ignore-not-found >/dev/null
+  kc delete configmap sr-autoheal-script --ignore-not-found >/dev/null
+  kc delete role,rolebinding sr-autoheal --ignore-not-found >/dev/null
+  kubectl delete clusterrole,clusterrolebinding sr-autoheal --ignore-not-found >/dev/null
+  remove_irsa "$NAMESPACE" "$SA"
+  aws cloudwatch delete-alarms --alarm-names "${CLUSTER_NAME}-autoheal-down"
+  log "autoheal removed (Deployment, permissions, IAM role, autoheal-down alarm)"; exit 0
 fi
 dry=false; [[ "$mode" == dry-run ]] && dry=true
 
@@ -127,4 +132,6 @@ spec:
         - { name: script, configMap: { name: sr-autoheal-script } }
 YAML
 kc rollout status deployment/sr-autoheal --timeout=180s >/dev/null
+kc get deploy sr-monitor >/dev/null 2>&1 && ! aws cloudwatch describe-alarms --alarm-names "${CLUSTER_NAME}-autoheal-down" --query 'MetricAlarms[0].AlarmName' --output text | grep -q autoheal \
+  && log "alarms are on: run srctl alarms once more to add the autoheal-down alarm"
 log "autoheal running (dry_run=$dry, sns=$([[ -n "$TOPIC_ARN" ]] && echo on || echo off)); logs: kubectl -n $NAMESPACE logs deploy/sr-autoheal -f"
