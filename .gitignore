@@ -1,0 +1,9 @@
+.work/
+config.env
+*.bak*
+*.pem
+*.key
+*.jks
+*.p12
+*.fe.conf
+*.cn.conf

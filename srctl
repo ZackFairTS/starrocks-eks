@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# StarRocks on EKS 运维入口。所有操作都从这里执行，不需要记脚本名。
+#   srctl [-c config.env] <命令> [参数]
+set -euo pipefail
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+S="$ROOT/scripts"
+if [[ "${1:-}" == -c ]]; then export CONFIG="$(readlink -f "$2")"; shift 2; fi
+
+usage() {
+  cat <<'EOF'
+用法：srctl [-c config.env] <命令> [参数]
+
+日常
+  status                    节点、Pod、FE/CN 登记情况
+  doctor                    体检：逐项检查并给出该执行的命令（出问题先跑它）
+  scale <N>                 CN 扩缩到 N 台（故障承接全量负载：scale 8；平时至少 2 台，1 台时滚动和节点故障会中断查询）
+  queries [list|kill|kill-user|slow|top|errors]   正在执行的查询（所有 FE）、终止查询；慢查询/失败查询（审计日志）
+  storage [--exact]         每个库/表的数据量 vs S3 桶占用，回收站/vacuum/历史版本设置
+
+故障处理
+  recover                   节点硬故障后的清理：释放卷挂载、删卡住的 Pod、解除误 cordon
+  autoheal on|off|dry-run   集群内自动修复（坏节点自动替换 + 自动清理），默认建议 on
+
+FE 元数据（3.3 没有集群快照，元数据丢了数据也读不回来）
+  backup-cron [on|off|run]                 集群内定时备份到 S3（默认每 4 小时，保留 14 天，缺备份告警）——生产必须开
+  restore-cluster --latest|--s3 <uri>|--snapshot <id>|--reopen   元数据全丢时恢复整个 FE 集群（恢复期间关闭所有访问入口）
+  backup [--no-snapshot|--no-s3]           立即备份 FE 元数据（EBS 快照 + S3 打包）
+  backup-schedule [小时] [保留份数]         用 AWS DLM 定时快照
+  restore --snapshot <id> | --s3 <uri>     从备份恢复单 FE
+  check-tables [--fix] [db...]             恢复后检查并重建撞号的表（恢复写入前必须执行）
+
+维护
+  rotate-root-password [--root-only]   轮换 root 和运维用户 sr_ops 的密码（不重启 Pod）
+  user list|create|passwd|drop|password   StarRocks 用户：密码随机生成，只存在 K8s Secret 里
+  config show|get|set|unset|check   FE/CN 参数：在所有节点在线修改并持久化（deploy 后写进 fe.conf/cn.conf），检查漂移
+  workload                  查询超时、查询排队、资源组（按角色）——上线前执行，参数见脚本头
+  upgrade-starrocks <版本> [--allow-minor] | --rollback | --history   StarRocks 升级/回退：体检、同步镜像、备份元数据、滚动、核对版本
+  upgrade-eks <版本> [--skip-nodes]                  EKS 小版本升级：控制面 → 托管插件 → 节点组（FE 逐个、Leader 最后，再 CN）
+  upgrade-nodes [fe|cn|all] [--release-version V]   节点组滚动升级 AMI（一次一个节点组，CN 先摘除再下线）
+  replace-fe-nodegroups <新后缀>                     FE 节点组蓝绿替换（换机型），一个可用区一个可用区，Leader 最后
+  replace-cn-nodegroup <新名字>                     CN 节点组蓝绿替换（换机型/多机型/子网等创建后不能改的设置）
+
+访问
+  access [on|off]           内网 NLB：FE 9030/8030 + FE Proxy 8080（集群外 Stream Load）
+  tls                       NLB 8443 TLS 监听（ACCESS_TLS=true，ACM 证书）；FE 自身的 MySQL TLS（FE_TLS）在官方 3.3 镜像里不可用
+  endpoints [on|off]        VPC 接口端点（ECR/STS/EC2/ASG/ELB/日志/指标/SNS），节点不经 NAT 也能启动和自愈
+  api-endpoint              EKS API 打开私有端点；按 EKS_PUBLIC_ACCESS_CIDRS 限制或关闭公网端点
+
+监控
+  logging                   日志外送到 CloudWatch Logs（建日志组和权限；之后 LOG_SHIPPING=true 再 deploy）
+  alarms [on|off]           集群内监控 sr-monitor + CloudWatch 告警到 SNS（不依赖 Prometheus）
+  monitoring                生成接入已有 Prometheus/Alertmanager/Grafana 的配置（需 PROM_SOURCE=<CIDR|sg-id>）
+
+生命周期
+  mirror-images [名字...]   把所有镜像同步到私有 ECR 并写 images.lock（IMAGE_SOURCE=ecr 时部署只用这些）
+  create                    创建 S3 桶 + EKS 集群 + 节点组
+  deploy                    部署或升级 StarRocks（改 config.env 后重跑）
+  smoke                     冒烟测试
+  destroy [--delete-bucket] 删除集群
+EOF
+}
+
+cmd="${1:-help}"; shift || true
+case "$cmd" in
+  status)          exec "$S/status.sh" "$@" ;;
+  doctor)          exec "$S/doctor.sh" "$@" ;;
+  scale)           [[ $# -eq 1 ]] || { echo "usage: srctl scale <N>" >&2; exit 1; }; exec "$S/scale-cn.sh" "$@" ;;
+  recover)         exec "$S/recover-node.sh" "$@" ;;
+  autoheal)        exec "$S/setup-autoheal.sh" "$@" ;;
+  backup-cron)     exec "$S/setup-fe-backup-cron.sh" "$@" ;;
+  restore-cluster) exec "$S/restore-fe-cluster.sh" "$@" ;;
+  backup)          exec "$S/backup-fe-meta.sh" "$@" ;;
+  backup-schedule) exec "$S/setup-fe-backup-schedule.sh" "$@" ;;
+  restore)         exec "$S/restore-fe-meta.sh" "$@" ;;
+  check-tables)    exec "$S/check-restored-tables.sh" "$@" ;;
+  replace-fe-nodegroups) exec "$S/replace-fe-nodegroups.sh" "$@" ;;
+  replace-cn-nodegroup) exec "$S/replace-cn-nodegroup.sh" "$@" ;;
+  rotate-root-password) exec "$S/rotate-root-password.sh" "$@" ;;
+  workload)        exec "$S/setup-workload.sh" "$@" ;;
+  config)          exec "$S/sr-config.sh" "$@" ;;
+  upgrade-starrocks) exec "$S/upgrade-starrocks.sh" "$@" ;;
+  user)            exec "$S/sr-user.sh" "$@" ;;
+  storage)         exec "$S/sr-storage.sh" "$@" ;;
+  queries)         exec "$S/sr-queries.sh" "$@" ;;
+  upgrade-eks)     exec "$S/upgrade-eks.sh" "$@" ;;
+  upgrade-nodes)   exec "$S/upgrade-nodes.sh" "$@" ;;
+  tls)             exec "$S/setup-tls.sh" "$@" ;;
+  endpoints)       exec "$S/setup-endpoints.sh" "$@" ;;
+  api-endpoint)    exec "$S/setup-api-endpoint.sh" "$@" ;;
+  access)          exec "$S/setup-access.sh" "$@" ;;
+  logging)         exec "$S/setup-logging.sh" "$@" ;;
+  alarms)          exec "$S/setup-alarms.sh" "$@" ;;
+  monitoring)      exec "$S/setup-monitoring.sh" "$@" ;;
+  mirror-images)   exec "$S/mirror-images.sh" "$@" ;;
+  create)          exec "$S/01-create-eks.sh" "$@" ;;
+  deploy)          exec "$S/02-deploy-starrocks.sh" "$@" ;;
+  smoke)           exec "$S/smoke-test.sh" "$@" ;;
+  destroy)         exec "$S/99-destroy.sh" "$@" ;;
+  help|-h|--help)  usage ;;
+  *)               echo "unknown command: $cmd" >&2; usage >&2; exit 1 ;;
+esac
