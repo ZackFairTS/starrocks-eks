@@ -14,7 +14,7 @@ CN_HEARTBEAT_PORT=9050
 target="${1:-}"
 [[ "$target" =~ ^[0-9]+$ ]] || die "usage: $0 <cn-count>"
 (( target >= 1 )) || die "CN count must be >= 1"
-(( target <= CN_MAX )) || die "CN count $target > CN_MAX=$CN_MAX (raise CN_MAX and the nodegroup max first)"
+(( target <= CN_MAX )) || die "CN count $target > CN_MAX=$CN_MAX: raise CN_MAX in config.env (check the EC2 vCPU quota and free subnet IPs first), then rerun"
 
 LOG="$WORK_DIR/scale-$(date -u +%Y%m%dT%H%M%SZ)-to-$target.log"
 exec > >(tee -a "$LOG") 2>&1
@@ -37,14 +37,42 @@ ready_cn_nodes() {
 ge() { [[ "$("$2")" -ge "$1" ]]; }   # ge <n> <函数>：函数输出 >= n
 le() { [[ "$("$2")" -le "$1" ]]; }
 
+# ASG 最近没成功的启动活动（vCPU 配额不够、机型缺货、子网没有 IP 等），超时时打印原因
+asg_failures() {
+  aws autoscaling describe-scaling-activities --auto-scaling-group-name "$asg" --max-items 10 \
+    --query "Activities[?StartTime>=\`$(date -u -d "@$t0" +%FT%TZ)\` && StatusCode!='Successful' && StatusCode!='InProgress'].[StatusCode,StatusMessage]" \
+    --output text 2>/dev/null | sort -u | cut -c1-300
+}
 wait_for() {  # wait_for <描述> <超时秒> <命令...>：命令返回 0 即完成
   local desc="$1" timeout="$2"; shift 2
   local start; start=$(now)
   until "$@"; do
-    (( $(now) - start > timeout )) && die "timeout waiting for: $desc"
+    if (( $(now) - start > timeout )); then
+      f="$(asg_failures)"; [[ -n "$f" ]] && log "ASG launch failures since this scale started:"$'\n'"$f"
+      die "timeout waiting for: $desc"
+    fi
     sleep 3
   done
   mark "$desc"
+}
+# 节点组上限小于目标数时调到 CN_MAX（ASG 的上限跟着节点组走，期望数超过上限会被拒绝）
+raise_nodegroup_max() {
+  local cfg max min want uid st
+  cfg="$(aws eks describe-nodegroup --cluster-name "$CLUSTER_NAME" --nodegroup-name "$CN_NODEGROUP" --query 'nodegroup.scalingConfig.[minSize,maxSize]' --output text)"
+  read -r min max <<<"$cfg"
+  # 期望数用 ASG 的实际值：EKS 节点组里的 desiredSize 会落后于 ASG（本脚本直接改 ASG），用它会多开或多关节点
+  want="$(asg_desired)"
+  (( max >= target )) && return 0
+  mark "nodegroup $CN_NODEGROUP max $max < $target: raising to CN_MAX=$CN_MAX"
+  uid="$(aws eks update-nodegroup-config --cluster-name "$CLUSTER_NAME" --nodegroup-name "$CN_NODEGROUP" \
+          --scaling-config "minSize=$min,maxSize=$CN_MAX,desiredSize=$want" --query 'update.id' --output text)"
+  local start; start=$(now)
+  until st="$(aws eks describe-update --name "$CLUSTER_NAME" --nodegroup-name "$CN_NODEGROUP" --update-id "$uid" --query 'update.status' --output text)"; [[ "$st" == Successful ]]; do
+    [[ "$st" == Failed || "$st" == Cancelled ]] && die "nodegroup update $uid $st: $(aws eks describe-update --name "$CLUSTER_NAME" --nodegroup-name "$CN_NODEGROUP" --update-id "$uid" --query 'update.errors[].errorMessage' --output text)"
+    (( $(now) - start > 600 )) && die "nodegroup update $uid not finished after 10 min"
+    sleep 5
+  done
+  mark "nodegroup $CN_NODEGROUP max = $CN_MAX"
 }
 
 # 副本数由 Operator 落实到 StatefulSet；Operator 不在时改 CR 不会生效，直接报错而不是干等
@@ -58,6 +86,7 @@ asg_desired() {
 mark "scale CN $cur -> $target (asg=$asg, desired=$(asg_desired))"
 
 if (( target > cur )); then
+  raise_nodegroup_max
   aws autoscaling set-desired-capacity --auto-scaling-group-name "$asg" --desired-capacity "$target"
   mark "ASG desired capacity = $target"
   kc patch starrockscluster "$SR_NAME" --type merge -p "{\"spec\":{\"starRocksCnSpec\":{\"replicas\":$target}}}" >/dev/null

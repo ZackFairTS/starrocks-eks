@@ -1,6 +1,6 @@
 # StarRocks 存算分离集群：EKS + 官方 Operator 部署与 CN 快速扩缩容
 
-在 AWS EKS 上用 StarRocks 官方 Kubernetes Operator（`kube-starrocks` Helm chart）部署存算分离（shared-data）集群：数据在 S3，计算节点 CN 无状态，故障或高峰时可以在几分钟内从 1 台扩到 8 台，再缩回来。
+在 AWS EKS 上用 StarRocks 官方 Kubernetes Operator（`kube-starrocks` Helm chart）部署存算分离（shared-data）集群：数据在 S3，计算节点 CN 无状态，故障或高峰时可以在几分钟内按需扩到 N 台，再缩回来。N 的上限由 `CN_MAX` 决定（默认 8，可以调大，见「扩缩容是怎么做的」），实际能开多少台取决于账号的 EC2 vCPU 配额、子网剩余 IP 和机型容量。
 
 ## 架构
 
@@ -116,6 +116,14 @@ mysql -h "$(kubectl -n starrocks get svc <集群>-fe -o jsonpath='{.status.loadB
 
 - **ASG**（EC2 Auto Scaling Group）：CN 节点组（`CN_NODEGROUP`，默认 `cn`）底层的伸缩组。它的期望数决定有几台 EC2。
 - **CR**（Custom Resource `StarRocksCluster`）：里面的 CN 副本数决定 Operator 把 StatefulSet 调成几个 Pod。
+
+**能扩到多少台。** 上限是 config.env 的 `CN_MAX`（默认 8，按「平时 1–2 台、故障时扩到 8 台」的生产方案定的），StarRocks 和这套脚本都没有 8 台的限制。要扩到更多台时把 `CN_MAX` 改大，直接 `srctl scale N`：节点组的上限小于 N 时脚本会先把它调到 `CN_MAX`（实测把节点组上限压到 2 后 `scale 3`，9 秒调好上限，97 秒 3 台全部 Alive）。新集群在 `srctl create` 时就按 `CN_MAX` 建节点组。真正的限制在账号和网络：
+
+- **EC2 vCPU 配额**（On-Demand 标准实例，`L-1216C47A`，整个账号整个区域共用）：生产机型 r7i.16xlarge 每台 64 vCPU，20 台 CN 就要 1280 vCPU，加上 FE。通常最先碰到，要提前申请。
+- **子网 IP**：每台节点和每个 Pod 各占一个 VPC IP，3 个子网要留够。
+- **机型容量**：单个可用区一次要很多台大机型时可能缺货，用多机型（`CN_INSTANCE_TYPES`）和容量预留（见「容量」）。
+- 新节点开不出来时，`srctl scale` 超时前会打印 ASG 的失败原因（配额不够、机型缺货、子网没 IP），不用自己去翻 ASG 活动。
+- FE 不用跟着改：3 台 FE 管几十台 CN 没有问题。实测只做到 8 台（生产规格 3 → 8 台 94 秒）。
 
 只改 CR，Pod 没有机器可放，一直 Pending；只改 ASG，开出来的是空机器。所以 `srctl scale N`（`scripts/scale-cn.sh`）两个一起改，每一步都打印耗时，完整记录写到 `.work/<集群>/scale-*.log`。
 
